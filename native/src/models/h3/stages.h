@@ -181,6 +181,7 @@ struct PackSettings {
   bool is_lock_video = false;
   model::GuidanceConfig guidance;
   std::vector<float> dial_shift;
+  bool allow_window_sparse_guides = false;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {
     return std::find(prompt_refs.sheets.begin(), prompt_refs.sheets.end(), int(i)) != prompt_refs.sheets.end();

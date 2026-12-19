@@ -284,7 +284,7 @@ void test_render_compat_matrix() {
       {"stop-after-step single-pass ok", &g_t2v, &single, {.audio_mode = AM::generate, .stop_after_step = 6}, ""},
       {"windowed + kf-until + kf", &g_kf, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, "--keyframe-until"},
       {"windowed + kf-until no kf", &g_t2v, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, ""},
-      {"windowed + guide + codec", &g_guide_aud, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::forced}, "--ref-tokens"},
+      {"windowed + guide + codec ok", &g_guide_aud, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::forced}, ""},
       {"windowed + guide + pcrg", &g_guide_aud, &win, {.ref_tokens_mode = RT::pcrg, .audio_mode = AM::forced}, "--ref-tokens"},
       {"windowed + guide + ref-mask", &g_guide_aud, &win, {.has_ref_mask = true, .audio_mode = AM::forced}, "--ref-mask"},
       {"windowed + T2V + codec ok", &g_t2v, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::generate}, ""},

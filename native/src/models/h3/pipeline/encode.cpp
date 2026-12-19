@@ -166,6 +166,22 @@ model::Request pack_gaze(const engine::Encoded& encoded, const engine::GazeSet& 
   return req;
 }
 
+engine::Encoded apply_gaze(const engine::Encoded& encoded, const engine::GazeSet& gazes,
+                           const engine::Geometry& geometry, const model::Options& options) {
+  engine::Encoded pruned = encoded;
+  if (pruned.sheets.empty()) {
+    if (!gazes.sheets.empty()) pruned.sheet.keep = gazes.sheets[0].keep;
+  } else {
+    for (std::size_t i = 0; i < std::min(pruned.sheets.size(), gazes.sheets.size()); ++i)
+      pruned.sheets[i].keep = gazes.sheets[i].keep;
+  }
+  for (std::size_t i = 0; i < std::min(pruned.guides.size(), gazes.guides.size()); ++i)
+    pruned.guides[i].keep = gazes.guides[i].keep;
+  if (pruned.guides.size() == 1 && !geometry.guides[0].is_prompt_only)
+    apply_ref_mask_override(pruned.guides[0], options.codec_opsd.ref_mask, geometry.guides[0].frames, false);
+  return pruned;
+}
+
 std::vector<engine::RefModBlock> open_refmod_blocks(std::span<const refmod::Spec> specs, bool allow_audio) {
   std::vector<engine::RefModBlock> blocks;
   int total_tokens = 0;
@@ -272,7 +288,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   cond.is_pcrg = cond.has_guide && (opts.codec_opsd.mode == engine::RefTokensMode::pcrg);
 
   const auto mark = Clock::now();
-  if (!s.wplan.is_windowed() && cond.has_guide && opts.codec_opsd.is_enabled && !cond.is_pcrg) {
+  if (cond.has_guide && opts.codec_opsd.is_enabled && !cond.is_pcrg) {
     const auto g0 = Clock::now();
     cond.gazes = codecs.gaze(s.eff, s.geometry, opts.codec_opsd);
     cond.gaze_ms = since_ms(g0);
@@ -281,7 +297,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   const int prompt_frames = s.wplan.is_windowed() ? engine::window_pixel_frames(s.wplan.window_t) : 0;
   const EncodeContext ctx{
       .stream = stream,
-      .gazes = (cond.gazes && opts.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr,
+      .gazes = (cond.gazes && opts.codec_opsd.is_vlm_drop && !s.wplan.is_windowed()) ? &*cond.gazes : nullptr,
       .keyframes = s.keyframes.empty() ? nullptr : &s.keyframes,
       .prompt_frames = prompt_frames,
       .capture_saliency = prompt_frames == 0 && opts.codec_opsd.mode == engine::RefTokensMode::pcrg,
@@ -490,7 +506,14 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   if (opts.spectral.active()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
 
   const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
-  s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
+  std::optional<engine::Encoded> window_pruned;
+  if (gazes && opts.codec_opsd.mode == engine::RefTokensMode::codec) {
+    window_pruned = apply_gaze(*src_encoded, *gazes, s.geometry, opts);
+    src_encoded = &*window_pruned;
+  }
+  engine::PackSettings window_pack = s.eff_pack;
+  window_pack.allow_window_sparse_guides = window_pruned.has_value();
+  s.wpacked = engine::pack_windows(*src_encoded, s.eff, window_pack, s.wplan, opts.is_window_rope_global, win_prompts);
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, has_guide);
   const std::string blend_label = format_window_blend(opts.window_blend);

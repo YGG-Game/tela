@@ -986,7 +986,8 @@ Window build_window_span(int start_t, int win_t, int win_audio, int win_ref_audi
 
 PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::span<const PackedRefMod> refmods,
                                 const WindowPlan& plan, std::size_t wi, std::span<const Prompt> window_prompts,
-                                bool is_window_rope_global, std::vector<int>& first_sparse_kept) {
+                                bool is_window_rope_global, bool allow_window_sparse_guides,
+                                std::vector<int>& first_sparse_kept) {
   const Window& win = plan.windows[wi];
   const bool is_windowed = plan.is_windowed(), is_last = wi + 1 == plan.windows.size();
   const Prompt& win_prompt = window_prompts.empty() ? e.prompt : window_prompts[wi];
@@ -1022,9 +1023,9 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
     const std::span<const std::uint8_t> win_pc = pg.pcrg.active ? sub(pg.pcrg.cache_only) : std::span<const std::uint8_t>{};
     if (is_windowed && (!pg.keep.empty() || pg.pcrg.active)) {
       const int kept = pg.pcrg.active ? (count_kept(win_pk) + count_kept(win_pc)) : count_kept(win_keep);
-      if (kept == 0 || (first_sparse_kept[gi] >= 0 && first_sparse_kept[gi] != kept))
+      if (kept == 0 || (!allow_window_sparse_guides && first_sparse_kept[gi] >= 0 && first_sparse_kept[gi] != kept))
         fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or set --window-frames 0");
-      first_sparse_kept[gi] = kept;
+      if (first_sparse_kept[gi] < 0) first_sparse_kept[gi] = kept;
     }
     auto [ra_len, ra_rows] = slice_ref_audio(pg.ref_audio_t, pg.ref_audio_rows);
     win_guide_audio_bufs.push_back(std::move(ra_rows));
@@ -1332,8 +1333,8 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     fail("pack_windows: composable guidance (--guidance / --slg) is not supported with windowed MultiDiffusion; pass --window-frames 0 or disable guidance");
   if (c.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guide_clips))
     fail("pack_windows: --keyframe-until > 0 with keyframes or --extend ...:soft is not supported with windowed MultiDiffusion; set --keyframe-until 0 or pass --window-frames 0");
-  if (g.has_any_vae_guide() && (c.ref_tokens_mode != RefTokensMode::full || c.has_ref_mask))
-    fail("windowed MultiDiffusion does not support --ref-tokens codec/pcrg or --ref-mask; pass --ref-tokens full or set --window-frames 0");
+  if (g.has_any_vae_guide() && (c.ref_tokens_mode == RefTokensMode::pcrg || c.has_ref_mask))
+    fail("windowed MultiDiffusion does not support --ref-tokens pcrg or --ref-mask; pass --ref-tokens full or set --window-frames 0");
   if (model::history_count(c.sampler) > 0) {
     const int steps = std::max(1, c.steps);
     const WindowSchedule ws = resolve_window_schedule(c.window_blend, steps, g.has_any_vae_guide());
@@ -1362,7 +1363,8 @@ WindowPackContext pack_windows(const Encoded& e, const tela_inputs& inputs, cons
   WindowPackContext ctx;
   ctx.windows.reserve(plan.windows.size());
   for (std::size_t wi = 0; wi < plan.windows.size(); ++wi)
-    ctx.windows.push_back(pack_single_window(p, e, packed_rms, plan, wi, window_prompts, is_window_rope_global, first_sparse_kept));
+    ctx.windows.push_back(pack_single_window(p, e, packed_rms, plan, wi, window_prompts, is_window_rope_global,
+                                             settings.allow_window_sparse_guides, first_sparse_kept));
 
   init_request_noise(ctx.base_request, e, p.g, p.eff_audio, inputs, settings, !plan.is_windowed());
   return ctx;

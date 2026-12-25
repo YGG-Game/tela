@@ -960,7 +960,7 @@ if(TELA_TESTS)
   tela_add_test(l0 adapters_zero_delta_matrix tests/l0/adapters_zero_delta_matrix.cpp tela_lora tela_common tela_h3_dit tela_kernels)
   tela_add_test(l0 kernels_linear_norm tests/l0/kernels_linear_norm.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_nvfp4 tests/l0/kernels_linear_nvfp4.cpp tela_kernels tela_qwen3vl)
-  tela_add_test(l0 kernels_linear_w4a8 tests/l0/kernels_linear_w4a8.cu tela_kernels)
+  tela_add_test(l0 kernels_linear_w4a8 tests/l0/kernels_linear_w4a8.cu tela_kernels tela_lora tela_nn)
   tela_add_test(l0 kernels_norm tests/l0/kernels_norm.cpp tela_kernels)
   tela_add_test(l0 kernels_pdl_graph tests/l0/kernels_pdl_graph.cpp tela_kernels)
   tela_add_test(l0 lora_fold_universal tests/l0/lora_fold_universal.cu tela_lora tela_h3_dit)
@@ -1030,6 +1030,7 @@ if(TELA_TESTS)
     kernels_norm
     kernels_spectral
     plan_cache_war
+    relayvsr_streaming_parity
     seedvr2_vae
     vae_dec_attn
     PROPERTIES LABELS "l0;sanitizer_fast"

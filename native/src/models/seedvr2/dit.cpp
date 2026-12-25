@@ -5,7 +5,8 @@
 #include "core/cuda_raii.h"
 #include "core/perf.h"
 #include "kernels/norm/norm.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 #include "models/seedvr2/kernels/ops.h"
 #include "nn/ctx.h"
 #include "nn/flash.h"
@@ -441,7 +442,7 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
 
   int mlp_chunk = k_default_mlp_chunk;
   std::size_t peak_scratch = measure_for_chunk(mlp_chunk);
-  const std::size_t avail = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
+  const std::size_t avail = vram::usable_bytes(device_, scratch_.capacity(), vram_budget_bytes);
   while (peak_scratch > avail && mlp_chunk > 512) {
     mlp_chunk /= 2;
     peak_scratch = measure_for_chunk(mlp_chunk);

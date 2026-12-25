@@ -1,10 +1,11 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/capacity.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "tela/engine.h"
 
 #include <cuda_runtime.h>
@@ -31,6 +32,8 @@ namespace tela::engine {
 struct Options;
 struct FrameSource;
 struct FrameSink;
+struct DecodeBuild;
+struct DecodeSummary;
 
 struct RenderIO {
   FrameSource* source = nullptr;
@@ -50,6 +53,7 @@ struct OptionDef {
   bool repeatable = false;
   bool allow_at_file = false;
   bool allow_colon_suffix = false;
+  bool allow_latent_upload = false;
 };
 
 struct ResidencyStatus {
@@ -238,6 +242,7 @@ struct Family {
   void (*quantize)(const Options& opts, const std::filesystem::path& out, cudaStream_t stream,
                    tela_progress_fn fn, void* ctx) = nullptr;
   std::filesystem::path (*resolve_alias)(std::string_view alias, std::span<const parse::ModelRoot> roots) = nullptr;
+  DecodeSummary (*decode_latents)(const DecodeBuild& req) = nullptr;
 };
 
 std::span<const Family> families();
@@ -310,7 +315,7 @@ inline MediaInputView require_media_input(const tela_inputs& in, std::string_vie
 }
 
 inline std::size_t current_vram_used_bytes(int device = -1) noexcept {
-  return vram::self_used_bytes(device);
+  return cuda::self_used_bytes(device);
 }
 
 }

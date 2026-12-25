@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
@@ -11,7 +12,8 @@
 #include "core/safetensors.h"
 #include "models/common/fit.h"
 #include "models/common/sampler.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
+#include "gpu/profile.h"
 #include "models/seedvr2/config.h"
 #include "models/seedvr2/dit.h"
 #include "models/seedvr2/kernels/color_fix.h"
@@ -175,7 +177,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     dit_.set_cancel_flag(cancel_flag_);
     vae_.set_cancel_flag(cancel_flag_);
 
-    const std::size_t usable = vram::usable_bytes_or_fallback(device_, 0, plan.vram_budget_bytes);
+    const std::size_t usable = vram::usable_bytes(device_, 0, plan.vram_budget_bytes);
     const std::size_t elem_bytes = (plan.target_format == linear::Format::int8) ? 1u : 2u;
     const std::size_t mlp_mult = (plan.arch.mlp_kind == MlpKind::swiglu) ? 3u : 2u;
     const std::size_t per_blk =
@@ -233,7 +235,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     constexpr std::size_t k_max_sz = std::numeric_limits<std::size_t>::max();
     const std::size_t dec_f32_bytes =
         (resized_bytes > k_max_sz / sizeof(float)) ? k_max_sz : (resized_bytes * sizeof(float));
-    os::require_host_ram(vram::sat_add(vram::sat_add(resized_bytes, dec_f32_bytes), out_bytes),
+    gpu::require_host_memory(vram::sat_add(vram::sat_add(resized_bytes, dec_f32_bytes), out_bytes),
                          "seedvr2 materialized clip");
     engine::ProgressMeta pm{
         .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
@@ -254,8 +256,8 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     const Safetensors vae_st(vae_path_);
     const std::size_t enc_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1) << 30);
-    if (dit_.is_loaded() && (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < enc_need)) {
-      if (is_oneshot_ || os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
+    if (dit_.is_loaded() && (is_oneshot_ || vram::usable_bytes(device_, 0, vram_budget_bytes_) < enc_need)) {
+      if (is_oneshot_ || os::plan_host_tier(dit_.host_bytes(), 0, cuda::probe_host_budget(device_)) == os::HostTier::disk)
         dit_.release_vram();
       else if (dit_.free_vram(stream))
         perf::state().record_heap_park("vae_vram");
@@ -267,7 +269,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         vae_.encode(resized_u8.data(), t_in, target_h, target_w, opts_.tile_size, opts_.tile_overlap,
                     vram_budget_bytes_, stream, &enc_tiled);
     sample_peak();
-    if (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) <
+    if (is_oneshot_ || vram::usable_bytes(device_, 0, vram_budget_bytes_) <
                            vram::sat_add(dit_.host_bytes(), std::size_t(512) << 20))
       vae_.release_vram();
     else
@@ -291,7 +293,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const auto t_samp0 = Clock::now();
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
-    const std::size_t dit_avail = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_);
+    const std::size_t dit_avail = vram::usable_bytes(device_, 0, vram_budget_bytes_);
     const int eff_batch = (opts_.batch_frames > 0) ? opts_.batch_frames
                                                    : pick_auto_batch_frames(t_lat, h_lat, w_lat, arch_.dim, dit_avail);
     int eff_overlap = 0;
@@ -424,8 +426,8 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const std::size_t dec_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1536) << 20);
     if (is_oneshot_) {
       dit_.release_vram();
-    } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < dec_need) {
-      if (os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
+    } else if (vram::usable_bytes(device_, 0, vram_budget_bytes_) < dec_need) {
+      if (os::plan_host_tier(dit_.host_bytes(), 0, cuda::probe_host_budget(device_)) == os::HostTier::disk)
         dit_.release_vram();
       else if (dit_.free_vram(stream))
         perf::state().record_heap_park("vae_vram");
@@ -436,7 +438,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
-    os::require_host_ram(vram::sat_add(dec_f32_bytes, out_bytes), "seedvr2 decoded f32 + output frames");
+    gpu::require_host_memory(vram::sat_add(dec_f32_bytes, out_bytes), "seedvr2 decoded f32 + output frames");
     vae_.load_decoder(vae_st, stream);
     bool dec_tiled = false;
     std::vector<float> dec_f32 =
@@ -447,7 +449,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     const std::size_t target_frame_elems = std::size_t(target_h) * target_w * 3;
     const std::size_t out_frame_bytes = std::size_t(out_h) * out_w * 3;
-    os::require_host_ram(out_bytes, "seedvr2 output frames");
+    gpu::require_host_memory(out_bytes, "seedvr2 output frames");
     res.frames.resize(out_bytes);
 
     const std::size_t cf_ws = color_fix::workspace_bytes(target_h, target_w, opts_.color_fix);

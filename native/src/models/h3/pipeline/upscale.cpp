@@ -6,12 +6,15 @@
 #include "models/common/fit.h"
 #include "models/common/liteca.h"
 #include "models/common/sampler.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/latent_upscaler.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -173,48 +176,26 @@ void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int 
 void crop_refvsr_decoded(const RefvsrFraming& f, std::span<const float> orig_audio, int orig_audio_samples,
                          int orig_audio_rate, engine::Decoded& decoded) {
   if (!f.active || decoded.frames.empty()) return;
-  if (decoded.width != f.stage2_width || decoded.height != f.stage2_height || decoded.frame_count != f.native_frames)
-    throw std::runtime_error("refvsr: decoded output geometry does not match framing plan");
-  const bool need_spatial = (f.crop_x != 0 || f.crop_y != 0 || f.out_width != decoded.width ||
-                             f.out_height != decoded.height);
-  if (need_spatial) {
-    const std::size_t src_stride = std::size_t(decoded.width) * 3;
-    const std::size_t src_frame = std::size_t(decoded.height) * src_stride;
-    const std::size_t dst_stride = std::size_t(f.out_width) * 3;
-    const std::size_t dst_frame = std::size_t(f.out_height) * dst_stride;
-    std::vector<std::uint8_t> cropped(std::size_t(f.src_frames) * dst_frame);
-    for (int fi = 0; fi < f.src_frames; ++fi) {
-      const std::uint8_t* sf = decoded.frames.data() + std::size_t(fi) * src_frame;
-      std::uint8_t* df = cropped.data() + std::size_t(fi) * dst_frame;
-      for (int y = 0; y < f.out_height; ++y) {
-        std::memcpy(df + std::size_t(y) * dst_stride,
-                    sf + std::size_t(f.crop_y + y) * src_stride + std::size_t(f.crop_x) * 3, dst_stride);
-      }
-    }
-    decoded.frames = std::move(cropped);
-    decoded.width = f.out_width;
-    decoded.height = f.out_height;
-  } else if (f.src_frames < decoded.frame_count) {
-    decoded.frames.resize(std::size_t(f.src_frames) * std::size_t(decoded.height) * std::size_t(decoded.width) * 3);
+  CanvasState cv;
+  cv.active = true, cv.refvsr_framing = f;
+  if (!orig_audio.empty() && orig_audio_samples > 0 && orig_audio_rate > 0) {
+    cv.audio.assign(orig_audio.begin(), orig_audio.end());
+    cv.audio_samples = orig_audio_samples, cv.audio_rate = orig_audio_rate, cv.encode_audio_locked = true;
   }
-  decoded.frame_count = f.src_frames;
-  if (!decoded.audio.empty()) {
-    if (!orig_audio.empty() && orig_audio_samples > 0 && orig_audio_rate > 0) {
-      const int target = int(std::llround(double(f.src_frames) / 24.0 * double(orig_audio_rate)));
-      const int keep = std::clamp(std::min(orig_audio_samples, target), 0, int(orig_audio.size() / 2));
-      decoded.audio.assign(orig_audio.begin(), orig_audio.begin() + std::ptrdiff_t(keep) * 2);
-      decoded.audio_rate = orig_audio_rate;
-    } else if (decoded.audio_rate > 0) {
-      const std::size_t target = std::size_t(std::llround(double(f.src_frames) / 24.0 * double(decoded.audio_rate)));
-      if (decoded.audio.size() > target * 2) decoded.audio.resize(target * 2);
-    }
-  }
+  composite_canvas(cv, {}, decoded);
 }
 
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept {
   plan::Settings out = base;
+  if (opts.latent_upscaler.stage2_spark_warmup) {
+    out.warmup = *opts.latent_upscaler.stage2_spark_warmup;
+    out.warmup_explicit = true;
+    return out;
+  }
   const float refvsr_sigma = opts.latent_upscaler.denoise > 0.f ? opts.latent_upscaler.denoise : 0.5f;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && refvsr_sigma <= 0.5f && !out.warmup_explicit) {
+  if (!out.warmup_explicit &&
+      (opts.latent_upscaler.mode == model::LatentUpscaleMode::split ||
+       (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && refvsr_sigma <= 0.5f))) {
     out.warmup = 0.f;
   }
   return out;
@@ -233,6 +214,27 @@ engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::Audio
       stage1_generated && has_audio_latent)
     return engine::AudioMode::locked_latent;
   return stage1_mode;
+}
+
+engine::PackSettings stage2_pack_settings(const model::Options& opts, const TwoStagePlan& plan,
+                                          const engine::Geometry& stage1_geom, engine::PackSettings base,
+                                          bool has_stage1_audio) {
+  base.knots = plan.stage2_knots;
+  base.denoise = 1.0f;
+  base.resume_step = 0;
+  base.prefix_noise_aug = 0.f;
+  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
+    base.sampler = model::Sampler::euler;
+    base.visual_aug = model::k_refvsr_visual_aug;
+    base.audio_aug = 1.0f;
+  }
+  if (opts.latent_upscaler.stage2_sampler) base.sampler = *opts.latent_upscaler.stage2_sampler;
+  if (!base.sheet_megapixels && base.sheet_short_edge <= 0) {
+    base.sheet_megapixels = double(stage1_geom.width) * double(stage1_geom.height) / (1024.0 * 1024.0);
+  }
+  base.audio_mode =
+      stage2_audio_mode(opts.latent_upscaler.mode, base.audio_mode, has_stage1_audio, base.audio_window);
+  return base;
 }
 
 void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
@@ -296,9 +298,9 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
     throw engine::ValidationError("latent-upscaler: cannot be combined with --facefix", "latent-upscaler");
   const bool stage2_mask_lock =
       (lu.mode == model::LatentUpscaleMode::split || lu.mode == model::LatentUpscaleMode::refine) &&
-      !parsed.canvas.empty() && !parsed.mask.empty() && !is_latent_canvas_path(parsed.canvas);
-  const bool refvsr_canvas =
-      lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() && parsed.mask.empty();
+      !parsed.canvas.empty() && !parsed.mask.empty() && !av_latent::is_path(parsed.canvas);
+  const bool refvsr_canvas = lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() &&
+                             parsed.mask.empty() && !av_latent::is_path(parsed.canvas);
   if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock && !refvsr_canvas)
     throw engine::ValidationError(
         "latent-upscaler: --canvas/--mask needs a two-stage mode (:<S1>+<S2> or :denoise=<d>), a media --canvas and "
@@ -333,7 +335,7 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
         std::format("stop-after-step={} must be < total steps ({})", parsed.stop_after_step, known_steps),
         "stop-after-step");
   if (parsed.pack.resume_step > 0) {
-    if (parsed.canvas.empty() || !is_latent_canvas_path(parsed.canvas))
+    if (parsed.canvas.empty() || !av_latent::is_path(parsed.canvas))
       throw engine::ValidationError("resume-step: requires a latent --canvas <file.safetensors>", "resume-step");
     if (parsed.pack.denoise < 1.f - 1e-6f)
       throw engine::ValidationError("resume-step: cannot be combined with --denoise < 1.0", "resume-step");
@@ -453,30 +455,32 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
 
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) return;
 
+  if ((w2 != s.geometry.width || h2 != s.geometry.height) &&
+      std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
+                  [](const engine::GuideClipSpec& gc) { return av_latent::is_path(gc.path); })) {
+    throw engine::ValidationError(
+        std::format("extend: latent --extend cannot be combined with geometry-changing two-stage --latent-upscaler "
+                    "({}x{} -> {}x{}); use upscale-only mode, same-size refine (none:denoise=<d>), or a video --extend",
+                    s.geometry.width, s.geometry.height, w2, h2),
+        "extend");
+  }
+  if (s.canvas.active && !opts.canvas.empty() && av_latent::is_path(opts.canvas)) {
+    throw engine::ValidationError(
+        "latent-upscaler: latent --canvas cannot be combined with two-stage --latent-upscaler; use upscale-only mode "
+        "or a pixel --canvas",
+        "latent-upscaler");
+  }
+
   tela_inputs eff2 = s.eff;
   eff2.width = w2;
   eff2.height = h2;
-  engine::PackSettings pack2 = s.eff_pack;
-  pack2.knots = s.two_stage.stage2_knots;
-  pack2.denoise = 1.0f;
-  pack2.resume_step = 0;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
-    pack2.sampler = model::Sampler::euler;
-    pack2.visual_aug = model::k_refvsr_visual_aug;
-    pack2.audio_aug = 1.0f;
-  }
-  if (opts.latent_upscaler.stage2_sampler) pack2.sampler = *opts.latent_upscaler.stage2_sampler;
-  if (!pack2.sheet_megapixels && pack2.sheet_short_edge <= 0) {
-    pack2.sheet_megapixels = double(s.geometry.width) * double(s.geometry.height) / (1024.0 * 1024.0);
-  }
   const bool has_canvas_audio = s.canvas.encode_audio_locked || !s.canvas.encoded.audio_latent.empty();
   const bool has_stage1_audio =
       s.geometry.audio_t > 0 &&
       (!s.two_stage.skip_stage1_dit ||
-       carry_standalone_canvas_audio(s.two_stage.skip_stage1_dit, has_canvas_audio, pack2.audio_mode,
-                                     pack2.audio_window));
-  pack2.audio_mode =
-      stage2_audio_mode(opts.latent_upscaler.mode, pack2.audio_mode, has_stage1_audio, pack2.audio_window);
+       carry_standalone_canvas_audio(s.two_stage.skip_stage1_dit, has_canvas_audio, s.eff_pack.audio_mode,
+                                     s.eff_pack.audio_window));
+  engine::PackSettings pack2 = stage2_pack_settings(opts, s.two_stage, s.geometry, s.eff_pack, has_stage1_audio);
   const bool drop_kf = pack2.keyframe_until > 0.f && pack2.knots.front() < pack2.keyframe_until;
   if (drop_kf) {
     pack2.pins.clear();
@@ -554,9 +558,9 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
     const std::size_t mapped =
         model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model);
     const std::size_t avail_no_evict =
-        vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, mapped);
+        vram::usable_bytes(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, mapped);
     const std::size_t avail_after_park =
-        vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, 0);
+        vram::usable_bytes(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, 0);
 
     model::UpscaleExecOpts exec{};
     exec.device = opts.device;
@@ -618,35 +622,20 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const int s1_stop = s.two_stage.stage1_stop_after_step;
   std::vector<std::vector<float>> stage1_step_noise_audio = std::move(s.request.step_noise_audio);
 
-  if (!s.eff_pack.sheet_megapixels && s.eff_pack.sheet_short_edge <= 0) {
-    s.eff_pack.sheet_megapixels = double(s.geometry.width) * double(s.geometry.height) / (1024.0 * 1024.0);
-  }
   s.eff.width = s.two_stage.target_width;
   s.eff.height = s.two_stage.target_height;
   if (!standalone_refvsr) s.eff.seed += 1;
-  s.eff_pack.knots = s.two_stage.stage2_knots;
-  s.eff_pack.denoise = 1.0f;
-  s.eff_pack.resume_step = 0;
   const model::Sampler stage1_sampler = s.eff_pack.sampler;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
-    s.eff_pack.sampler = model::Sampler::euler;
-    s.eff_pack.visual_aug = model::k_refvsr_visual_aug;
-    s.eff_pack.audio_aug = 1.0f;
-  }
+  if (opts.latent_upscaler.stage2_sampler && *opts.latent_upscaler.stage2_sampler != stage1_sampler)
+    log("latent_upscaler",
+        std::format("stage2 sampler={} (stage1 {})",
+                    parse::name_of(model::sampler_names, *opts.latent_upscaler.stage2_sampler),
+                    parse::name_of(model::sampler_names, stage1_sampler)));
+  s.eff_pack = stage2_pack_settings(opts, s.two_stage, s.geometry, std::move(s.eff_pack), !audio_vae.empty());
   s.eff_attn = stage2_attention(opts, s.eff_attn);
-  if (opts.latent_upscaler.stage2_sampler) {
-    if (*opts.latent_upscaler.stage2_sampler != stage1_sampler)
-      log("latent_upscaler",
-          std::format("stage2 sampler={} (stage1 {})",
-                      parse::name_of(model::sampler_names, *opts.latent_upscaler.stage2_sampler),
-                      parse::name_of(model::sampler_names, stage1_sampler)));
-    s.eff_pack.sampler = *opts.latent_upscaler.stage2_sampler;
-  }
-  s.eff_pack.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, s.eff_pack.audio_mode, !audio_vae.empty(),
-                                            s.eff_pack.audio_window);
 
   const bool stage2_mask_lock =
-      s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !is_latent_canvas_path(opts.canvas);
+      s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !av_latent::is_path(opts.canvas);
   std::vector<float> preserved_canvas_audio = std::move(s.canvas.audio);
   const int preserved_audio_samples = s.canvas.audio_samples;
   const int preserved_audio_rate = s.canvas.audio_rate;

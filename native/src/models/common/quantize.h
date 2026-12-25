@@ -82,11 +82,22 @@ std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cac
 
 std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::string_view log_tag = "nvfp4") noexcept;
 
+struct ComfyQuantSpec {
+  std::string format;
+  std::optional<bool> convrot;
+  std::string source;
+};
+
+bool has_comfy_quant(const Safetensors& st, std::string_view prefix);
+std::optional<ComfyQuantSpec> read_comfy_quant_spec(const Safetensors& st, std::string_view prefix);
 int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols);
 void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols);
 void convrot_inplace(float* x, int cols, int group_size);
 void convrot_256_inplace(float* x, int cols);
+const TensorView& check_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows);
 void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst);
+std::span<const std::byte> read_int8_row_scale_bytes(const Safetensors& st, std::string_view prefix, int rows,
+                                                     std::vector<float>& expanded);
 
 struct F16Range {
   std::size_t offset = 0;

@@ -1,17 +1,15 @@
 #include "models/h3/pipeline/internal.h"
 
 #include "core/log.h"
-#include "core/parse.h"
-#include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/video_vae.h"
-#include "models/h3/video_vae_config.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <format>
-#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -20,34 +18,15 @@
 
 namespace tela::models::h3 {
 
-bool is_latent_canvas_path(const std::filesystem::path& path) {
-  return parse::ascii_lower(path.extension().string()) == ".safetensors";
-}
-
 namespace {
 
 CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& eff) {
-  const Safetensors st(opts.canvas);
-  if (!st.has("video")) throw engine::ValidationError("inpaint: latent --canvas missing 'video' tensor", "canvas");
-  const TensorView& info = st.at("video");
-  if (!is_float_dtype(info.dtype))
-    throw engine::ValidationError("inpaint: latent --canvas needs F32, F16 or BF16 'video' values", "canvas");
-  if (info.shape.size() != 4 || info.shape[0] != model::latent_channels)
-    throw engine::ValidationError(std::format("inpaint: latent --canvas needs 'video' shape [{},T,H,W], got {}",
-                                              model::latent_channels, format_shape(info.shape)), "canvas");
-  const std::int64_t t = info.shape[1], h = info.shape[2], w = info.shape[3];
-  constexpr int k_int_max = std::numeric_limits<int>::max();
-  if (t < 1 || t > ((k_int_max - 5) / vae::k_clip_length) * 5 + 2 || (t != 1 && (t - 2) % 5 != 0))
-    throw engine::ValidationError(std::format("inpaint: invalid latent --canvas time dimension {}", t), "canvas");
-  if (h < model::patch || w < model::patch || h % model::patch || w % model::patch ||
-      h > k_int_max / vae::k_vae_ratio || w > k_int_max / vae::k_vae_ratio)
-    throw engine::ValidationError(std::format("inpaint: invalid latent --canvas spatial dimensions {}x{}", w, h), "canvas");
+  av_latent::Data lat = av_latent::read(opts.canvas, "inpaint: latent --canvas");
 
   CanvasState next;
-  next.frames = vae::Decoder::output_frames(int(t));
-  next.width = int(w) * vae::k_vae_ratio, next.height = int(h) * vae::k_vae_ratio;
-  if (engine::latent_frames(next.frames) != int(t))
-    throw engine::ValidationError("inpaint: latent --canvas frames do not round-trip", "canvas");
+  next.frames = lat.info.frames;
+  next.width = lat.info.width();
+  next.height = lat.info.height();
   if (opts.has_explicit_megapixels)
     throw engine::ValidationError(std::format("inpaint: cannot resize {}x{} latent --canvas via megapixels",
                                               next.width, next.height), "size");
@@ -58,52 +37,13 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
     throw engine::ValidationError(std::format("inpaint: requested {} frames, latent --canvas has {}",
                                               eff.frames, next.frames), "frames");
 
-  std::size_t count = 1;
-  for (const auto dim : info.shape) {
-    if (count > next.encoded.latent.max_size() / std::size_t(dim))
-      throw engine::ValidationError("inpaint: latent --canvas exceeds float storage limit", "canvas");
-    count *= std::size_t(dim);
-  }
-  next.encoded.latent = read_as<float>(st, "video");
-  if (next.encoded.latent.size() != count)
-    throw engine::ValidationError("inpaint: latent --canvas element count mismatch", "canvas");
-  if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
-    throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
-  next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
-  auto read_audio_tensor = [&](const char* name) -> std::pair<std::vector<float>, int> {
-    const TensorView& ainfo = st.at(name);
-    if (!is_float_dtype(ainfo.dtype))
-      throw engine::ValidationError(std::format("inpaint: latent --canvas needs F32, F16 or BF16 '{}' values", name),
-                                    "canvas");
-    if (ainfo.shape.size() != 3 || ainfo.shape[0] != model::audio_in || ainfo.shape[1] != model::audio_streams ||
-        ainfo.shape[2] <= 0 || ainfo.shape[2] > k_int_max)
-      throw engine::ValidationError(std::format("inpaint: latent --canvas needs '{}' shape [{},{},A], got {}", name,
-                                                model::audio_in, model::audio_streams, format_shape(ainfo.shape)),
-                                    "canvas");
-    const int at = int(ainfo.shape[2]);
-    std::vector<float> data = read_as<float>(st, name);
-    if (data.size() != std::size_t(model::audio_in) * model::audio_streams * at)
-      throw engine::ValidationError(std::format("inpaint: latent --canvas '{}' element count mismatch", name), "canvas");
-    if (!std::ranges::all_of(data, [](float v) { return std::isfinite(v); }))
-      throw engine::ValidationError(std::format("inpaint: latent --canvas '{}' contains non-finite values", name),
-                                    "canvas");
-    return {std::move(data), at};
-  };
-  if (st.has("audio")) {
-    auto [data, at] = read_audio_tensor("audio");
-    next.encoded.audio_latent = std::move(data);
-    next.encoded.audio_t = at;
-  }
-  if (st.has("audio_state")) {
-    auto [data, at] = read_audio_tensor("audio_state");
-    if (next.encoded.audio_t > 0 && at != next.encoded.audio_t)
-      throw engine::ValidationError(
-          std::format("inpaint: latent --canvas 'audio_state' time {} does not match 'audio' time {}", at,
-                      next.encoded.audio_t),
-          "canvas");
-    next.encoded.audio_state = std::move(data);
-    next.encoded.audio_t = at;
-  }
+  next.encoded.latent = std::move(lat.video);
+  next.encoded.audio_latent = std::move(lat.audio);
+  next.encoded.audio_state = std::move(lat.audio_state);
+  next.encoded.t = lat.info.t;
+  next.encoded.h = lat.info.h;
+  next.encoded.w = lat.info.w;
+  next.encoded.audio_t = lat.info.audio_t;
   next.active = true;
   return next;
 }
@@ -111,6 +51,12 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
 }
 
 void check_canvas_options(const model::Options& opts) {
+  if (opts.pack.prefix_noise_aug > 0.f &&
+      (opts.pack.is_lock_video || !opts.dub.empty() || !opts.canvas.empty() || !opts.mask.empty() ||
+       opts.pack.is_facefix))
+    throw engine::ValidationError(
+        "prefix-noise-aug: cannot be combined with --dub, --canvas, --mask, or --facefix",
+        "prefix-noise-aug");
   if (opts.pack.is_lock_video || !opts.dub.empty()) {
     if (!opts.canvas.empty())
       throw engine::ValidationError("dub: --dub cannot be combined with --canvas", "dub");
@@ -120,7 +66,7 @@ void check_canvas_options(const model::Options& opts) {
       throw engine::ValidationError("dub: --dub requires a video file", "dub");
     if (engine::inpaint::is_image_path(opts.dub))
       throw engine::ValidationError("dub: --dub requires a video file, not a still image", "dub");
-    if (is_latent_canvas_path(opts.dub))
+    if (av_latent::is_path(opts.dub))
       throw engine::ValidationError("dub: --dub requires a video file, not a latent .safetensors", "dub");
     if (!opts.dwd_adapter.empty())
       throw engine::ValidationError("dub: --dub cannot be combined with --dwd-adapter", "dub");
@@ -156,7 +102,7 @@ void check_canvas_options(const model::Options& opts) {
     return;
   }
   engine::check_file(opts.canvas, "canvas");
-  if ((!opts.mask.empty() || opts.pack.is_facefix) && is_latent_canvas_path(opts.canvas))
+  if ((!opts.mask.empty() || opts.pack.is_facefix) && av_latent::is_path(opts.canvas))
     throw engine::ValidationError(
         "inpaint: latent --canvas cannot be combined with --mask or --facefix; masked edits need a "
         "still or video --canvas",
@@ -180,7 +126,7 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
   if (media_path.empty()) return;
   if (pack.is_lock_video && eff.frames == 1)
     throw engine::ValidationError("dub: --dub requires a multi-frame video (--frames >= 5)", "dub");
-  if (!pack.is_lock_video && is_latent_canvas_path(media_path)) {
+  if (!pack.is_lock_video && av_latent::is_path(media_path)) {
     CanvasState next = read_latent_canvas(opts, eff);
     log("inpaint", std::format("mode=canvas_latent shape={}x{}x{}x{} size={}x{} frames={} denoise={:.2f}",
                                model::latent_channels, next.encoded.t, next.encoded.h, next.encoded.w,
@@ -290,29 +236,95 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
   out.encode_ms += since_ms(c0);
 }
 
+void CanvasCompositeSink::open(int width, int height, int expected_frames, double fps,
+                               const engine::VideoAudioSource& audio, int fps_num, int fps_den) {
+  dec_w_ = width, dec_h_ = height, out_w_ = width, out_h_ = height, out_f_ = expected_frames, frame_idx_ = 0;
+  adjusted_audio_.clear(), adjusted_audio_rate_ = 0;
+  engine::VideoAudioSource eff_audio = audio;
+  if (canvas_.active) {
+    if (canvas_.refvsr_framing.active) {
+      const RefvsrFraming& f = canvas_.refvsr_framing;
+      if (width != f.stage2_width || height != f.stage2_height || expected_frames != f.native_frames)
+        throw std::runtime_error("refvsr: decoded output geometry does not match framing plan");
+      out_w_ = f.out_width, out_h_ = f.out_height, out_f_ = f.src_frames;
+      if (audio.kind == engine::AudioSourceKind::pcm_f32 && audio.pcm.pcm && audio.pcm.samples > 0 && audio.pcm.rate > 0) {
+        const bool use_orig =
+            canvas_.encode_audio_locked && !canvas_.audio.empty() && canvas_.audio_samples > 0 && canvas_.audio_rate > 0;
+        const float* src_pcm = use_orig ? canvas_.audio.data() : audio.pcm.pcm;
+        const int src_rate = use_orig ? canvas_.audio_rate : audio.pcm.rate;
+        const std::size_t src_n = use_orig ? std::min(std::size_t(canvas_.audio_samples), canvas_.audio.size() / 2)
+                                           : std::size_t(audio.pcm.samples);
+        const std::size_t keep = std::min(src_n, std::size_t(std::max<long long>(0, std::llround(double(f.src_frames) / 24.0 * double(src_rate)))));
+        adjusted_audio_.assign(src_pcm, src_pcm + keep * 2u);
+        adjusted_audio_rate_ = src_rate;
+        eff_audio.pcm = {adjusted_audio_.data(), int(adjusted_audio_.size() / 2), adjusted_audio_rate_};
+      }
+    } else if (!canvas_.orig_mask.empty()) {
+      const int exp_w = canvas_.crop_plan.active ? canvas_.crop_plan.render_w : canvas_.width;
+      const int exp_h = canvas_.crop_plan.active ? canvas_.crop_plan.render_h : canvas_.height;
+      if (width != exp_w || height != exp_h || expected_frames != canvas_.frames)
+        throw std::runtime_error(canvas_.crop_plan.active ? "inpaint: decoded facefix crop size does not match canvas plan"
+                                                          : "inpaint: decoded size does not match canvas size");
+      out_w_ = canvas_.crop_plan.active ? canvas_.crop_plan.full_w : canvas_.width;
+      out_h_ = canvas_.crop_plan.active ? canvas_.crop_plan.full_h : canvas_.height;
+      out_f_ = canvas_.frames;
+    }
+  }
+  mid_idx_ = (mid_frame_rgb_ && out_f_ > 0) ? (out_f_ / 2) : -1;
+  inner_.open(out_w_, out_h_, out_f_, fps, eff_audio, fps_num, fps_den);
+}
+
+void CanvasCompositeSink::write_frame(const std::uint8_t* rgb) {
+  const int fi = frame_idx_++;
+  const std::uint8_t* emit = rgb;
+  if (canvas_.active) {
+    if (canvas_.refvsr_framing.active) {
+      const RefvsrFraming& f = canvas_.refvsr_framing;
+      if (fi >= f.src_frames) return;
+      if (f.crop_x != 0 || f.crop_y != 0 || f.out_width != dec_w_ || f.out_height != dec_h_) {
+        const std::size_t src_s = std::size_t(dec_w_) * 3, dst_s = std::size_t(f.out_width) * 3;
+        scratch_.resize(std::size_t(f.out_height) * dst_s);
+        for (int y = 0; y < f.out_height; ++y)
+          std::memcpy(scratch_.data() + std::size_t(y) * dst_s, rgb + std::size_t(f.crop_y + y) * src_s + std::size_t(f.crop_x) * 3, dst_s);
+        emit = scratch_.data();
+      }
+    } else if (!canvas_.orig_mask.empty()) {
+      const std::size_t px = std::size_t(out_h_) * out_w_;
+      scratch_.resize(px * 3);
+      if (canvas_.crop_plan.active)
+        engine::inpaint::paste_back_crop_frame(canvas_.orig_rgb.data() + std::size_t(fi) * px * 3, rgb,
+                                               canvas_.orig_mask.data() + std::size_t(fi) * px, canvas_.crop_plan,
+                                               mask_.feather_px, scratch_.data());
+      else
+        engine::inpaint::composite_full_frame(canvas_.orig_rgb.data() + std::size_t(fi) * px * 3, rgb,
+                                              canvas_.orig_mask.data() + std::size_t(fi) * px, canvas_.height,
+                                              canvas_.width, mask_.feather_px, scratch_.data());
+      emit = scratch_.data();
+    }
+  }
+  if (mid_frame_rgb_ && fi == mid_idx_) mid_frame_rgb_->assign(emit, emit + std::size_t(out_w_) * out_h_ * 3);
+  inner_.write_frame(emit);
+}
+
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded) {
   if (!canvas.active || decoded.frames.empty()) return;
-  if (canvas.refvsr_framing.active) {
-    const std::span<const float> orig_audio =
-        canvas.encode_audio_locked ? std::span<const float>(canvas.audio) : std::span<const float>{};
-    crop_refvsr_decoded(canvas.refvsr_framing, orig_audio, canvas.encode_audio_locked ? canvas.audio_samples : 0,
-                        canvas.encode_audio_locked ? canvas.audio_rate : 0, decoded);
-    return;
+  engine::MemoryFrameSink sink;
+  CanvasCompositeSink comp(sink, canvas, mask);
+  engine::VideoAudioSource audio{};
+  if (!decoded.audio.empty() && decoded.audio_rate > 0) {
+    audio.kind = engine::AudioSourceKind::pcm_f32;
+    audio.pcm = {decoded.audio.data(), int(decoded.audio.size() / 2), decoded.audio_rate};
   }
-  if (canvas.orig_mask.empty()) return;
-  if (canvas.crop_plan.active) {
-    if (decoded.width != canvas.crop_plan.render_w || decoded.height != canvas.crop_plan.render_h ||
-        decoded.frame_count != canvas.frames)
-      throw std::runtime_error("inpaint: decoded facefix crop size does not match canvas plan");
-    decoded.frames = engine::inpaint::paste_back_crop(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
-                                                      canvas.frames, canvas.crop_plan, mask.feather_px);
-    decoded.width = canvas.crop_plan.full_w;
-    decoded.height = canvas.crop_plan.full_h;
-  } else {
-    if (decoded.width != canvas.width || decoded.height != canvas.height || decoded.frame_count != canvas.frames)
-      throw std::runtime_error("inpaint: decoded size does not match canvas size");
-    decoded.frames = engine::inpaint::composite_full(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
-                                                     canvas.frames, canvas.height, canvas.width, mask.feather_px);
+  comp.open(decoded.width, decoded.height, decoded.frame_count, 24.0, audio);
+  const std::size_t fbytes = os::checked_rgb_bytes(1, decoded.height, decoded.width);
+  for (int fi = 0; fi < decoded.frame_count; ++fi)
+    comp.write_frame(decoded.frames.data() + std::size_t(fi) * fbytes);
+  comp.finish();
+  decoded.frames = std::move(sink.frames());
+  decoded.width = comp.out_width(), decoded.height = comp.out_height(), decoded.frame_count = comp.out_frames();
+  if (!comp.adjusted_audio().empty()) {
+    decoded.audio = comp.adjusted_audio();
+    decoded.audio_rate = comp.adjusted_audio_rate();
   }
 }
 

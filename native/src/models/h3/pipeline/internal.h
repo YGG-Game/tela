@@ -110,7 +110,20 @@ struct RenderState {
   std::string name = "render";
   double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0, upscale_ms = 0;
   std::size_t dit_peak_bytes = 0;
+  int dit_resident_blocks = model::block_count;
 };
+
+struct DitReloadSpec {
+  std::filesystem::path overlay;
+  std::vector<lora::File> eff_loras;
+  std::size_t cn_bytes = 0;
+  bool has_audio = true;
+  model::StepHead head{};
+};
+
+void reset_graph_cache(model::Model& model, cudaStream_t stream = nullptr, bool trim = true) noexcept;
+void evict_model_for_reload(model::Model& model, const DitReloadSpec& spec, cudaStream_t stream,
+                            const char* reason = nullptr);
 
 bool same_file_path(const std::filesystem::path& a, const std::filesystem::path& b);
 std::size_t effective_budget_bytes(const model::Model& model, int device, std::size_t vram_budget_bytes);
@@ -118,13 +131,40 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream);
 void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram");
 
-bool is_latent_canvas_path(const std::filesystem::path& path);
 void check_canvas_options(const model::Options& opts);
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,
                    CanvasState& canvas, cudaStream_t stream, engine::RenderResult& out);
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded);
+
+class CanvasCompositeSink final : public engine::FrameSink {
+ public:
+  CanvasCompositeSink(engine::FrameSink& inner, const CanvasState& canvas, const engine::MaskSpec& mask,
+                      std::vector<std::uint8_t>* mid_frame_rgb = nullptr) noexcept
+      : inner_(inner), canvas_(canvas), mask_(mask), mid_frame_rgb_(mid_frame_rgb) {}
+
+  void open(int width, int height, int expected_frames, double fps, const engine::VideoAudioSource& audio = {},
+            int fps_num = 0, int fps_den = 0) override;
+  void write_frame(const std::uint8_t* rgb) override;
+  void finish() override { inner_.finish(); }
+
+  int out_width() const noexcept { return out_w_; }
+  int out_height() const noexcept { return out_h_; }
+  int out_frames() const noexcept { return out_f_; }
+  const std::vector<float>& adjusted_audio() const noexcept { return adjusted_audio_; }
+  int adjusted_audio_rate() const noexcept { return adjusted_audio_rate_; }
+
+ private:
+  engine::FrameSink& inner_;
+  const CanvasState& canvas_;
+  engine::MaskSpec mask_;
+  std::vector<std::uint8_t>* mid_frame_rgb_ = nullptr;
+  std::vector<std::uint8_t> scratch_;
+  std::vector<float> adjusted_audio_;
+  int adjusted_audio_rate_ = 0;
+  int dec_w_ = 0, dec_h_ = 0, out_w_ = 0, out_h_ = 0, out_f_ = 0, frame_idx_ = 0, mid_idx_ = -1;
+};
 
 enum class WeightAction : std::uint8_t { keep, rebranch, reload_same_device, reload_new_device };
 enum class CodecAction : std::uint8_t { keep, reconfigure_retention, reset };
@@ -151,6 +191,16 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
                              const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                              const std::vector<lora::File>& next_eff);
 
+struct RefTokenPlan {
+  bool has_guide = false;
+  bool is_pcrg = false;
+  bool run_gaze = false;
+  bool pass_vlm_gazes = false;
+};
+
+RefTokenPlan plan_ref_tokens(const engine::Geometry& g, const engine::CodecOpsdSettings& settings,
+                             bool is_windowed) noexcept;
+
 void check_inputs(const tela_inputs& in);
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
@@ -176,6 +226,9 @@ bool carry_standalone_canvas_audio(bool skip_stage1_dit, bool has_canvas_audio, 
                                    engine::AudioWindow audio_window = {}) noexcept;
 engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
                                     bool has_audio_latent, engine::AudioWindow audio_window = {}) noexcept;
+engine::PackSettings stage2_pack_settings(const model::Options& opts, const TwoStagePlan& plan,
+                                          const engine::Geometry& stage1_geom, engine::PackSettings base,
+                                          bool has_stage1_audio);
 void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
                              std::vector<float>& stage1_audio_state,
                              std::vector<std::vector<float>>& stage1_step_noise_audio,

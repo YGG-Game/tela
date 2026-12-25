@@ -8,6 +8,7 @@
 #include "models/h3/dit.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <optional>
@@ -435,6 +436,11 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     else fail(key, value, "wanted local or global");
   } else if (key == "window-blend") {
     apply_window_blend(options, key, value);
+  } else if (key == "prefix-noise-aug") {
+    const float aug = number<float>(key, value, value);
+    if (!(std::isfinite(aug) && aug >= 0.f && aug <= 0.5f))
+      fail(key, value, "must be a finite number in [0, 0.5]");
+    options.pack.prefix_noise_aug = aug;
   } else if (key == "audio") {
     apply_audio(options, key, value);
   } else if (key == "knots") {
@@ -468,10 +474,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     } else {
       const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
       if (tokens.empty() || tokens[0].empty())
-        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:no-audio][:soft]");
+        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:head|:tail][:no-audio][:soft]");
       engine::GuideClipSpec spec;
       spec.path = parse::path_from_utf8(tokens[0]);
-      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false;
+      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false, seen_anchor = false;
       for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
         const std::string_view tok = tokens[ti];
         if (tok.empty()) fail(key, value, "empty modifier after ':'");
@@ -488,6 +494,14 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
           if (seen_soft) fail(key, value, "duplicate :soft modifier");
           seen_soft = true;
           spec.mode = engine::AnchorMode::cond;
+        } else if (low_tok == "head") {
+          if (seen_anchor) fail(key, value, "duplicate :head/:tail modifier");
+          seen_anchor = true;
+          spec.anchor = engine::ClipAnchor::head;
+        } else if (low_tok == "tail") {
+          if (seen_anchor) fail(key, value, "duplicate :head/:tail modifier");
+          seen_anchor = true;
+          spec.anchor = engine::ClipAnchor::tail;
         } else if (low_tok.starts_with("at=")) {
           if (seen_at) fail(key, value, "duplicate :at=<idx> modifier");
           seen_at = true;
@@ -498,7 +512,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
           const auto [stop, ec] = std::from_chars(tok.data(), end, f);
           if (ec != std::errc{} || stop != end)
             fail(key, value,
-                 "unknown modifier '" + std::string(tok) + "' (expected :<frames>, :at=<idx>, :no-audio, or :soft)");
+                 "unknown modifier '" + std::string(tok) +
+                     "' (expected :<frames>, :at=<idx>, :head, :tail, :no-audio, or :soft)");
           if (seen_frames) fail(key, value, "duplicate frames modifier");
           if (f <= 0) fail(key, value, "frames must be positive");
           spec.max_frames = f;
@@ -661,6 +676,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},
       {"window-blend", K::text, H::allow},
+      {"prefix-noise-aug", K::number, H::allow},
       {"audio", K::text, H::allow},
       {"knots", K::text, H::allow},
       {"shift", K::text, H::allow},
@@ -670,12 +686,12 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"ref-mask", K::media_input, H::upload_only},
       {"first-frame", K::media_input, H::upload_only, R::first_frame},
       {"last-frame", K::media_input, H::upload_only, R::last_frame},
-      {"extend", K::media_input, H::upload_only, R::none, nullptr, true},
+      {"extend", K::media_input, H::upload_only, R::none, nullptr, true, false, false, true},
       {"ref-vlm-drop", K::flag, H::allow},
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
-      {"canvas", K::media_input, H::upload_only, R::edit_canvas},
+      {"canvas", K::media_input, H::upload_only, R::edit_canvas, nullptr, false, false, false, true},
       {"mask", K::media_input, H::upload_only, R::edit_mask},
       {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},
@@ -731,7 +747,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       const std::size_t plus = tok.find('+');
       if (plus != std::string_view::npos) {
         if (spec.same_size)
-          fail(key, value, "same-size refine (none) cannot use :<S1>+<S2>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]");
+          fail(key, value,
+               "same-size refine (none) cannot use :<S1>+<S2>; pass :denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]");
         if (has_split_steps) fail(key, value, "duplicate <S1>+<S2> modifier");
         if (plus == 0 || plus + 1 == tok.size() || tok.find('+', plus + 1) != std::string_view::npos)
           fail(key, value, "wanted <S1>+<S2> with positive integers (e.g. :2+1 or :3+1)");
@@ -754,7 +771,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, or :sampler=<name>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, :sampler=<name>, or :spark-warmup=<0..1>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -763,7 +780,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     const std::string_view mv = tok.substr(eq + 1);
     if (mk == "split") {
       if (spec.same_size)
-        fail(key, value, "same-size refine (none) cannot use :split=<sigma>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]");
+        fail(key, value,
+             "same-size refine (none) cannot use :split=<sigma>; pass :denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]");
       if (has_split_sigma) fail(key, value, "duplicate split modifier");
       const float s = number<float>(key, value, mv);
       if (!(s > 0.f && s < 1.f)) fail(key, value, "split sigma must be in (0, 1)");
@@ -798,8 +816,13 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     } else if (mk == "sampler") {
       if (spec.stage2_sampler) fail(key, value, "duplicate sampler modifier");
       spec.stage2_sampler = named(key, value, sampler_names, ascii_lower(mv));
+    } else if (mk == "spark-warmup") {
+      if (spec.stage2_spark_warmup) fail(key, value, "duplicate spark-warmup modifier");
+      const float w = number<float>(key, value, mv);
+      if (!(w >= 0.f && w <= 1.f)) fail(key, value, "spark-warmup must be in [0, 1]");
+      spec.stage2_spark_warmup = w;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, or sampler)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, sampler, or spark-warmup)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
@@ -815,6 +838,9 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (spec.stage2_sampler && spec.mode == LatentUpscaleMode::upscale_only)
     fail(key, value,
          ":sampler=<name> overrides the refine pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
+  if (spec.stage2_spark_warmup && spec.mode == LatentUpscaleMode::upscale_only)
+    fail(key, value,
+         ":spark-warmup=<0..1> overrides the stage-2 pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
   return spec;
 }
 
@@ -976,6 +1002,8 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
     if (opts.image_vae == "auto") opts.image_vae = find_default_image_vae(roots);
     else if (!opts.image_vae.empty())
       opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
+  } else {
+    opts.image_vae.clear();
   }
   opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
   const bool can_dl_preview = allow_preview_download && opts.dub.empty() &&
@@ -983,15 +1011,17 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   opts.preview_vae.path = resolve_preview_vae(opts.preview_vae, roots, can_dl_preview, emit_log);
 }
 
-engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
+engine::CodecPaths make_codec_paths(const Options& o, CodecPathScope scope) {
+  const bool need_text = (scope == CodecPathScope::full);
+  const bool need_image_vae = (scope != CodecPathScope::refmod);
   return {
-      .text_encoder = refmod_only ? std::filesystem::path{} : o.text_encoder,
-      .plato_key = refmod_only ? std::filesystem::path{} : o.plato_key,
+      .text_encoder = need_text ? o.text_encoder : std::filesystem::path{},
+      .plato_key = need_text ? o.plato_key : std::filesystem::path{},
       .video_vae = o.video_vae,
       .video_vae_decode = o.video_vae_decode,
-      .image_vae = refmod_only ? std::filesystem::path{} : o.image_vae,
+      .image_vae = need_image_vae ? o.image_vae : std::filesystem::path{},
       .audio_vae = o.audio_vae,
-      .tokenizer = refmod_only ? std::filesystem::path{} : o.tokenizer,
+      .tokenizer = need_text ? o.tokenizer : std::filesystem::path{},
       .models = o.models,
       .has_explicit_models = o.has_explicit_models,
       .is_vae_encode_int8 = o.is_vae_encode_int8,
@@ -1001,7 +1031,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .is_preload_codecs = o.is_preload_codecs,
       .device = o.device,
       .spill_dir = o.spill_dir,
-      .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
+      .prompt_dir = need_text ? (parse::default_cache_dir() / "prompts") : std::filesystem::path{},
       .is_oneshot = o.is_oneshot,
   };
 }
@@ -1170,6 +1200,32 @@ std::string low_step_no_lora_warning(const Options& options, const StepHead& hea
       "running {} steps on {} with no LoRA can produce under-denoised video and quiet audio; "
       "pair with a turbo/distilled LoRA (or --dwd-adapter / FastH3-Omni), or raise --steps to 20-30 with --cfg.",
       steps, ckpt);
+}
+
+std::string video_only_lora_audio_warning(const Options& options, bool has_audio) {
+  if (!has_audio || options.pack.audio_mode != engine::AudioMode::generate) return {};
+  if (options.pack.guidance.needs_cfg() || options.cfg_scale > 1.0f) return {};
+  static constexpr std::string_view k_video_only_tags[] = {"fl2v", "flf2v", "ref2v", "t2v", "i2v"};
+  for (const lora::File& f : options.loras) {
+    if (f.strength == 0.f) continue;
+    const std::string name = parse::utf8_from_path(f.path.filename());
+    const std::string low = ascii_lower(name);
+    for (std::string_view tag : k_video_only_tags) {
+      std::size_t pos = low.find(tag);
+      while (pos != std::string::npos) {
+        const std::size_t end = pos + tag.size();
+        const bool word_start = (pos == 0) || !std::isalnum(static_cast<unsigned char>(low[pos - 1]));
+        const bool is_av = (end < low.size() && low[end] == 'a');
+        if (word_start && !is_av) {
+          return "video-only LoRA '" + name +
+                 "' paired with audio generation at cfg=1.0: audio latents are unguided and may degrade; "
+                 "use an fl2va/ref2va audio-trained LoRA, --cfg > 1.0, or --audio none";
+        }
+        pos = low.find(tag, end);
+      }
+    }
+  }
+  return {};
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {

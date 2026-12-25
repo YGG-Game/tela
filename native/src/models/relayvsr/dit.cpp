@@ -8,7 +8,8 @@
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 #include "models/relayvsr/kernels/ops.h"
 #include "models/relayvsr/schedule.h"
 #include "nn/ctx.h"
@@ -523,7 +524,7 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
   const int max_past = multi_chunk ? (k_wan_context_frames - 1) : 0;
   int mlp_chunk = k_default_mlp_chunk;
   std::size_t peak_scratch = measure_for(chunk, max_past, mlp_chunk);
-  const std::size_t avail = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
+  const std::size_t avail = vram::usable_bytes(device_, scratch_.capacity(), vram_budget_bytes);
   while (peak_scratch > avail && mlp_chunk > 512) {
     mlp_chunk /= 2;
     peak_scratch = measure_for(chunk, max_past, mlp_chunk);

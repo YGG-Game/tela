@@ -221,18 +221,6 @@ bool is_translating_iommu_type(std::string_view type) noexcept;
 bool sysfs_gpu_iommu_is_translating(const std::filesystem::path& sysfs_pci_root) noexcept;
 }
 
-constexpr std::size_t mul_div_floor(std::size_t val, std::size_t num, std::size_t den) noexcept {
-  if (den == 0 || num == 0 || val == 0) return 0;
-  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
-  if (val <= k_max / num) return (val * num) / den;
-  const std::size_t q = val / den;
-  const std::size_t r = val % den;
-  if (q > k_max / num) return k_max;
-  const std::size_t hi = q * num;
-  const std::size_t lo = r <= k_max / num ? (r * num) / den : (r / den) * num;
-  return hi > k_max - lo ? k_max : hi + lo;
-}
-
 constexpr std::size_t host_reserve_bytes(std::size_t total_bytes) noexcept {
   if (total_bytes == 0) return 0;
   return std::min(total_bytes / 4, std::clamp(total_bytes / 8, std::size_t(512) << 20, std::size_t(4) << 30));
@@ -306,8 +294,6 @@ std::size_t currently_pinned_bytes() noexcept;
 HostBudget probe_host_budget(bool allow_pin = true,
                              std::optional<std::size_t> dxgi_non_local_budget_bytes = std::nullopt) noexcept;
 HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noexcept;
-std::size_t host_mem_available_bytes() noexcept;
-std::size_t host_mem_total_bytes() noexcept;
 std::size_t host_ram_env_bytes() noexcept;
 std::size_t host_ram_budget_bytes() noexcept;
 std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept;
@@ -345,9 +331,6 @@ int parse_cgroup_v1_cpu_quota(std::string_view quota_us_text, std::string_view p
 int read_cgroup_cpu_quota_at(const std::filesystem::path& proc_cgroup_path,
                              const std::filesystem::path& cgroup_root) noexcept;
 }
-std::size_t host_pin_limit_bytes() noexcept;
-std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes,
-                                   std::size_t budget_cap_bytes = 0) noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 

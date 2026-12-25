@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/os.h"
 #include "kernels/attn/attn.h"
 #include "kernels/linear/linear.h"
 
@@ -23,7 +24,10 @@ struct Facts {
   bool has_fp8 = false;
   bool has_fp4 = false;
   bool is_integrated = false;
+  bool is_wddm = false;
 };
+
+using os::resolve_is_wddm;
 
 enum class Support : std::uint8_t {
   tested,

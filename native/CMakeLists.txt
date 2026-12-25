@@ -785,6 +785,8 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_registry tests/cpu/engine/engine_registry.cpp tela_engine)
   tela_add_test(cpu engine_request tests/cpu/engine/engine_request.cpp tela_engine)
   tela_add_test(cpu engine_serve tests/cpu/serve/engine_serve.cpp tela_cli_support)
+  tela_add_test(cpu multirequest_media_matrix tests/cpu/serve/multirequest_media_matrix.cpp tela_cli_support)
+  tela_add_test(cpu dispatch_matrix tests/cpu/nn/dispatch_matrix.cpp tela_nn tela_gpu)
   tela_add_test(cpu serve_auth tests/cpu/serve/serve_auth.cpp tela_cli_support)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine/engine_switch_cpu.cpp tela_engine_util)
@@ -802,6 +804,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_anyflow2 tests/cpu/models/model_anyflow2.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_blob_store tests/cpu/models/model_blob_store.cpp tela_common tela_h3_pipeline)
   tela_add_test(cpu model_controlnet tests/cpu/models/model_controlnet.cpp tela_h3_dit tela_engine)
+  tela_add_test(cpu controlnet_plan tests/cpu/models/controlnet_plan.cpp tela_h3_dit tela_memory_plan_host)
   tela_add_test(cpu model_dial tests/cpu/models/model_dial.cpp tela_h3_dit tela_cli_support)
   tela_add_test(cpu cli_pull tests/cpu/cli/cli_pull.cpp tela_cli_support)
   tela_add_test(cpu model_modulation tests/cpu/models/model_modulation.cpp tela_h3_dit tela_engine)
@@ -901,6 +904,28 @@ if(TELA_TESTS)
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/.."
   )
 
+  if(UNIX AND NOT APPLE)
+    add_executable(test_allocation_trace tests/formal/allocations.cpp tests/formal/trace.cpp)
+    target_include_directories(test_allocation_trace PRIVATE
+      ${PROJECT_SOURCE_DIR}/tests
+      ${PROJECT_SOURCE_DIR}/src
+      ${PROJECT_SOURCE_DIR}/include
+    )
+    target_link_libraries(test_allocation_trace PRIVATE tela_core CUDA::cudart ${CMAKE_DL_LIBS})
+    tela_apply_warnings(test_allocation_trace)
+    foreach(symbol IN ITEMS dlsym mmap munmap ftruncate pwrite cudaMalloc cudaFree
+            cudaHostAlloc cudaFreeHost cudaHostRegister cudaHostUnregister
+            cudaHostGetDevicePointer cudaMemsetAsync cudaMemcpyAsync
+            cudaStreamSynchronize cudaDeviceSynchronize)
+      target_link_options(test_allocation_trace PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
+    add_test(NAME allocation_trace COMMAND "${Python3_EXECUTABLE}"
+             "${PROJECT_SOURCE_DIR}/../scripts/check_allocation_trace.py"
+             "$<TARGET_FILE:test_allocation_trace>")
+    set_tests_properties(allocation_trace PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+    add_dependencies(tela_l0_tests test_allocation_trace)
+  endif()
+
   set_tests_properties(
     c_abi_concurrency
     cli_combinations
@@ -914,6 +939,7 @@ if(TELA_TESTS)
     engine_output_name
     engine_preview
     engine_serve
+    multirequest_media_matrix
     fastpath_contracts
     h3_preview_tae
     health_residency
@@ -941,6 +967,7 @@ if(TELA_TESTS)
     core_oom_report
     engine_interactions
     engine_serve
+    multirequest_media_matrix
     fastpath_contracts
     h3_preview_tae
     health_residency
@@ -978,6 +1005,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_attn_reblock_large tests/l0/kernels_attn_reblock_large.cpp tela_kernels)
   tela_add_test(l0 kernels_conv_prepare tests/l0/kernels_conv_prepare.cpp tela_kernels)
   tela_add_test(l0 kernels_controlnet tests/l0/kernels_controlnet.cpp tela_h3_dit)
+  tela_add_test(l0 controlnet_ring_parity tests/l0/controlnet_ring_parity.cpp tela_h3_dit)
   tela_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp tela_kernels)
   tela_add_test(l0 kernels_fuzz tests/l0/kernels_fuzz.cpp tela_kernels)
@@ -989,6 +1017,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_linear_int4 tests/l0/kernels_linear_int4.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_int8 tests/l0/kernels_linear_int8.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_matrix tests/l0/kernels_linear_matrix.cpp tela_kernels)
+  tela_add_test(l0 kernels_epilogue_matrix tests/l0/kernels_epilogue_matrix.cpp tela_kernels tela_gpu)
   tela_add_test(l0 quant_loader_roundtrip tests/l0/quant_loader_roundtrip.cpp tela_common tela_kernels tela_gpu)
   tela_add_test(l0 adapters_zero_delta_matrix tests/l0/adapters_zero_delta_matrix.cpp tela_lora tela_common tela_h3_dit tela_kernels)
   tela_add_test(l0 kernels_linear_norm tests/l0/kernels_linear_norm.cpp tela_kernels)
@@ -1060,6 +1089,7 @@ if(TELA_TESTS)
     kernels_linear_int4
     kernels_linear_int8
     kernels_linear_matrix
+    kernels_epilogue_matrix
     kernels_linear_norm
     kernels_linear_w4a8
     kernels_norm
